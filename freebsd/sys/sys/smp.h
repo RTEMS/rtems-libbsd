@@ -177,10 +177,11 @@ extern int smp_threads_per_core;
 extern cpuset_t all_cpus;
 extern cpuset_t cpuset_domain[MAXMEMDOM]; 	/* CPUs in each NUMA domain. */
 #else /* __rtems__ */
-#define mp_maxid 0U
-#define mp_maxcpus 1
-#define mp_ncpus 1
-#define all_cpus 1U
+#include <rtems/rtems/scheduler.h>
+#define mp_maxid (rtems_scheduler_get_processor_maximum() - 1)
+#define mp_maxcpus (rtems_scheduler_get_processor_maximum())
+#define mp_ncpus (rtems_scheduler_get_processor_maximum())
+#define all_cpus (rtems_scheduler_get_processor_maximum())
 #endif /* __rtems__ */
 
 struct pcb;

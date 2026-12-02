@@ -4205,6 +4205,8 @@ restart:
 	if ((slab = keg_fetch_free_slab(keg, domain, rr, flags)) != NULL)
 		return (slab);
 #else /* __rtems__ */
+		if ((flags & M_WAITOK) == 0)
+			break;
   }
 #endif /* __rtems__ */
 

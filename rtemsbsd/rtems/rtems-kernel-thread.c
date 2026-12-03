@@ -95,10 +95,10 @@ rtems_bsd_thread_create(Thread_Control *thread, int wait)
 		struct sleepqueue *sq = sleepq_alloc();
 		if (sq != NULL) {
 			td->td_proc = &proc0;
-			td->td_ucred = proc0.p_ucred;
+			td->td_ucred = crget();
+			crcopy(td->td_ucred, proc0.p_ucred);
 			td->td_thread = thread;
 			td->td_sleepqueue = sq;
-			crhold(td->td_ucred);
 		} else {
 			free(td, M_TEMP);
 			td = NULL;
@@ -115,9 +115,28 @@ rtems_bsd_get_curthread(int wait)
 {
 	Thread_Control *executing = _Thread_Get_executing();
 	struct thread *td = rtems_bsd_get_thread(executing);
+	uid_t uid = getuid();
+	gid_t gid = getgid();
 
 	if (td == NULL) {
 		td = rtems_bsd_thread_create(executing, wait);
+	}
+
+	if (td != NULL) {
+		if (td->td_ucred->cr_uid != uid || td->td_ucred->cr_gid != gid) {
+			if (td->td_ucred->cr_ref > 1) {
+				struct ucred* newcred = crget();
+				crcopy(newcred, td->td_ucred);
+				crfree(td->td_ucred);
+				td->td_ucred = newcred;
+			}
+			td->td_ucred->cr_uid = uid;
+			td->td_ucred->cr_ruid = uid;
+			td->td_ucred->cr_svuid = uid;
+			td->td_ucred->cr_gid = gid;
+			td->td_ucred->cr_rgid = gid;
+			td->td_ucred->cr_svgid = gid;
+		}
 	}
 
 	return td;

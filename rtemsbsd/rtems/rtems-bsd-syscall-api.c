@@ -1115,7 +1115,7 @@ rtems_bsd_sysgen_open_node(
 	 * parent directory vnode to position ourselves in the parent
 	 * directory. The pathloc vnode points to the '.' or '..'  directory.
 	 */
-	if (rtems_bsd_libio_loc_to_vnode(&iop->pathinfo) ==
+	if (!creat && rtems_bsd_libio_loc_to_vnode(&iop->pathinfo) ==
 	    rtems_bsd_libio_loc_to_vnode(rootloc)) {
 		opath = ".";
 		opathlen = 1;

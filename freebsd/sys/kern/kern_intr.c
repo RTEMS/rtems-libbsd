@@ -1009,7 +1009,9 @@ intr_event_schedule_thread(struct intr_event *ie, struct trapframe *frame)
 	    ie->ie_thread == NULL)
 		return (EINVAL);
 
+#ifndef __rtems__
 	ctd = curthread;
+#endif /* __rtems__ */
 	it = ie->ie_thread;
 	td = it->it_thread;
 

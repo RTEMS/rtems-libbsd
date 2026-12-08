@@ -1140,13 +1140,15 @@ rtems_bsd_sysgen_open_node(
 	} else {
 		/*
 		 * We need the parent directory so open can find the
-		 * entry. If we are creating the file the pathinfo
-		 * vnode entry is the directory open uses to create
-		 * the file in.
+		 * entry. If we are creating a file that does not exist
+		 * the lookup stops at the parent and the pathinfo vnode
+		 * entry is the directory open uses to create the file in.
 		 */
+		struct vnode *vn = rtems_bsd_libio_loc_to_vnode(&iop->pathinfo);
+
 		cdir = rtems_bsd_libio_loc_to_vnode_dir(&iop->pathinfo);
-		if (cdir == NULL || creat) {
-			cdir = rtems_bsd_libio_loc_to_vnode(&iop->pathinfo);
+		if (cdir == NULL || (creat && vn->v_type == VDIR)) {
+			cdir = vn;
 		}
 		if (pwd->pwd_cdir == NULL) {
 			cdir = rtems_bsd_libio_loc_to_vnode_dir(rootloc);

@@ -60,4 +60,6 @@ rtems_bsd_get_task_id(const struct thread *td)
 	return td->td_thread->Object.id;
 }
 
+bool rtems_bsd_get_extension_index(size_t *index);
+
 #endif /* _RTEMS_BSD_MACHINE_RTEMS_BSD_THREAD_H_ */

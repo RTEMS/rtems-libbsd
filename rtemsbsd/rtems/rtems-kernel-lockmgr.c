@@ -145,18 +145,51 @@ lockmgr_trace(const char *label, const char dir, const struct lock *lk)
 #endif
 
 static int
+lockmgr_acquire_mutex(struct lock *lk, u_int flags, struct lock_object *ilk)
+{
+	int err;
+	if ((flags & LK_INTERLOCK) != 0 && ilk != NULL) {
+		err = rtems_bsd_mutex_trylock(&lk->lock_object);
+		if (!err) {
+			if ((flags & LK_NOWAIT) != 0) {
+				lockmgr_exit(flags, ilk, EBUSY);
+				return (EBUSY);
+			}
+			lockmgr_exit(flags, ilk, 0);
+			rtems_bsd_mutex_lock(&lk->lock_object);
+		} else {
+			lockmgr_exit(flags, ilk, 0);
+		}
+	} else if ((flags & LK_NOWAIT) != 0) {
+		err = rtems_bsd_mutex_trylock(&lk->lock_object);
+		if (!err) {
+			return (EBUSY);
+		}
+	} else {
+		rtems_bsd_mutex_lock(&lk->lock_object);
+	}
+	return (0);
+}
+
+static int
 lockmgr_slock_hard(struct lock *lk, u_int flags, struct lock_object *ilk,
     const char *file, int line)
 {
-	uintptr_t x;
+	int error = 0;
+	uintptr_t x, v;
 	lockmgr_trace("slock", 'I', lk);
-	rtems_bsd_mutex_lock(&lk->lock_object);
-	x = lk->lk_lock;
-	atomic_store_rel_ptr(&lk->lk_lock, x + LK_ONE_SHARER);
+	error = lockmgr_acquire_mutex(lk, flags, ilk);
+
+	if (error == 0) {
+		v = lk->lk_lock;
+		if ((v & LK_SHARE) != 0 || lk->lk_recurse == 0) {
+			x = (v | LK_SHARE) + LK_ONE_SHARER;
+			atomic_store_rel_ptr(&lk->lk_lock, x);
+		}
+	}
 	lockmgr_trace("slock", 'O', lk);
 	LOCK_LOG_LOCK("SLOCK", &lk->lock_object, 0, lk->lk_recurse, file, line);
-	lockmgr_exit(flags, ilk, 0);
-	return 0;
+	return error;
 }
 
 static int
@@ -165,17 +198,12 @@ lockmgr_xlock_hard(struct lock *lk, u_int flags, struct lock_object *ilk,
 {
 	int error = 0;
 	lockmgr_trace("xlock", 'I', lk);
-	if ((flags & LK_NOWAIT) != 0) {
-		if (!rtems_bsd_mutex_trylock(&lk->lock_object))
-			error = EBUSY;
-	} else {
-		rtems_bsd_mutex_lock(&lk->lock_object);
-	}
+	error = lockmgr_acquire_mutex(lk, flags, ilk);
+
 	if (error == 0) {
 		atomic_store_rel_ptr(&lk->lk_lock, 0);
-		lockmgr_trace("xlock", 'O', lk);
 	}
-	lockmgr_exit(flags, ilk, 0);
+	lockmgr_trace("xlock", 'O', lk);
 	return error;
 }
 
@@ -183,8 +211,6 @@ static int
 lockmgr_upgrade(struct lock *lk, u_int flags, struct lock_object *ilk,
     const char *file, int line)
 {
-	uintptr_t x, v;
-	int error = 0;
 	/*
 	 * RTEMS does not support shared locks so locking a shared
 	 * lock is locking an exclusive lock. This logic is here to
@@ -193,12 +219,10 @@ lockmgr_upgrade(struct lock *lk, u_int flags, struct lock_object *ilk,
 	 */
 	LOCK_LOG_LOCK("XUPGRADE", &lk->lock_object, 0, 0, file, line);
 	lockmgr_trace("xupgrade", 'I', lk);
-	v = lk->lk_lock;
-	x = v & ~LK_SHARE;
-	atomic_store_rel_ptr(&lk->lk_lock, x);
+	atomic_store_rel_ptr(&lk->lk_lock, 0);
 	lockmgr_trace("xupgrade", 'O', lk);
 	lockmgr_exit(flags, ilk, 0);
-	return error;
+	return 0;
 }
 
 static int
@@ -208,10 +232,10 @@ lockmgr_downgrade(struct lock *lk, u_int flags, struct lock_object *ilk,
 	uintptr_t x;
 	LOCK_LOG_LOCK("XDOWNGRADE", &lk->lock_object, 0, 0, file, line);
 	lockmgr_trace("xdowngrade", 'I', lk);
-	x = lk->lk_lock;
-	x &= LK_ALL_WAITERS;
+	x = LK_UNLOCKED + ((lk->lk_recurse + 1) * LK_ONE_SHARER);
 	atomic_store_rel_ptr(&lk->lk_lock, x);
 	lockmgr_trace("xdowngrade", 'O', lk);
+	lockmgr_exit(flags, ilk, 0);
 	return 0;
 }
 
@@ -276,12 +300,7 @@ lockmgr_xunlock_hard(struct lock *lk, uintptr_t x, u_int flags,
 	    "XUNLOCK", &lk->lock_object, 0, lk->lk_recurse, file, line);
 	lockmgr_trace("xunlock", 'I', lk);
 	if (lk->lk_recurse == 0) {
-		uintptr_t v, x;
-		x = lk->lk_lock;
-		if (x != 0)
-			x -= LK_ONE_SHARER;
-		v = x | LK_SHARE;
-		atomic_store_rel_ptr(&lk->lk_lock, v);
+		atomic_store_rel_ptr(&lk->lk_lock, LK_UNLOCKED);
 	}
 	rtems_bsd_mutex_unlock(&lk->lock_object);
 	lockmgr_trace("xunlock", 'O', lk);

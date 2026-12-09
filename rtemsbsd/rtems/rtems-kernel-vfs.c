@@ -187,6 +187,7 @@ rtems_bsd_vfs_vnode_componentname(struct componentname *cnd, struct vnode *vp,
 	tvp = vp;
 	error = vn_vptocnp(&tvp, name, &sznamelen);
 	if (error == 0) {
+		vrele(tvp);
 		name = &name[sznamelen];
 		sznamelen = namemax - sznamelen;
 	} else {
@@ -218,7 +219,9 @@ rtems_bsd_vfs_eval_token(rtems_filesystem_eval_path_context_t *ctx, void *arg,
 	struct vnode *dvp;
 	struct vnode *cdir;
 	struct vnode *rdir;
-  struct pwd *pwd;
+	struct pwd *pwd;
+	struct pwddesc *oldpd;
+	struct pwddesc *newpd;
 	char ntoken[NAME_MAX + 1];
 	u_long op = LOOKUP;
 	u_long flags = 0;
@@ -277,18 +280,24 @@ rtems_bsd_vfs_eval_token(rtems_filesystem_eval_path_context_t *ctx, void *arg,
 
 	flags |= WANTPARENT;
 
+	oldpd = td->td_proc->p_pd;
+	newpd = pdinit(oldpd, false);
+	td->td_proc->p_pd = newpd;
+
 	pwd = pwd_get_smr();
 	rdir = pwd->pwd_rdir;
 	cdir = pwd->pwd_cdir;
+
 	vref(rdir);
 	vref(cdir);
+	vref(*vpp);
 	pwd_chroot(curthread, rootvnode);
 	pwd_chdir(curthread, *vpp);
-	vref(*vpp);
 
 	bcopy(token, ntoken, tokenlen);
 	ntoken[tokenlen] = '\0';
 
+	vref(*vpp);
 	NDINIT_ATVP(&nd, op, flags, UIO_USERSPACE, ntoken, *vpp);
 	error = namei(&nd);
 
@@ -300,14 +309,16 @@ rtems_bsd_vfs_eval_token(rtems_filesystem_eval_path_context_t *ctx, void *arg,
 		    no_more_path ? "no-more-path" : "more-path");
 	}
 
+	pwd_chroot(curthread, rdir);
+	pwd_chdir(curthread, cdir);
+	vrele(rdir);
+
 	if (error != 0) {
-		NDFREE_PNBUF(&nd);
+		pdescfree(td);
+		td->td_proc->p_pd = oldpd;
 		rtems_filesystem_eval_path_error(ctx, error);
 		return RTEMS_FILESYSTEM_EVAL_PATH_GENERIC_DONE;
 	}
-
-	pwd_chroot(curthread, rdir);
-	pwd_chdir(curthread, cdir);
 
 	/*
 	 * If there is no more path and this is the last token and the lookup
@@ -322,9 +333,18 @@ rtems_bsd_vfs_eval_token(rtems_filesystem_eval_path_context_t *ctx, void *arg,
 	*vpp = nd.ni_vp;
 
 	NDFREE_PNBUF(&nd);
+	if (nd.ni_dvp != NULL) {
+		if ((flags & LOCKPARENT) != 0 && nd.ni_dvp != nd.ni_vp) {
+			VOP_UNLOCK(nd.ni_dvp);
+		}
+		vrele(nd.ni_dvp);
+	}
 	if (nd.ni_vp != NULL) {
 		vrele(nd.ni_vp);
 	}
+
+	pdescfree(td);
+	td->td_proc->p_pd = oldpd;
 
 	if (*vpp == rtems_bsd_libio_loc_to_vnode(rootloc)) {
 		if (RTEMS_BSD_VFS_TRACE) {
@@ -584,7 +604,10 @@ rtems_bsd_vfs_mknod(const rtems_filesystem_location_info_t *parentloc,
 	struct thread *td = curthread;
 	struct filedesc *fdp = td->td_proc->p_fd;
 	struct vnode *vn = rtems_bsd_libio_loc_to_vnode(parentloc);
+	struct vnode *cdir;
 	struct pwd *pwd;
+	struct pwddesc *oldpd;
+	struct pwddesc *newpd;
 	char *path = RTEMS_DECONST(char *, name);
 	int error;
 
@@ -608,8 +631,14 @@ rtems_bsd_vfs_mknod(const rtems_filesystem_location_info_t *parentloc,
 		    type, name, namelen, mode, dev, vn);
 	}
 
+	oldpd = td->td_proc->p_pd;
+	newpd = pdinit(oldpd, false);
+	td->td_proc->p_pd = newpd;
+
 	pwd = pwd_get_smr();
-	vref(pwd->pwd_cdir);
+	cdir = pwd->pwd_cdir;
+
+	vref(vn);
 	pwd_chdir(curthread, vn);
 
 	switch (mode & S_IFMT) {
@@ -628,6 +657,12 @@ rtems_bsd_vfs_mknod(const rtems_filesystem_location_info_t *parentloc,
 		vrele(vn);
 		break;
 	}
+
+	vref(cdir);
+	pwd_chdir(curthread, cdir);
+
+	pdescfree(td);
+	td->td_proc->p_pd = oldpd;
 
 	if (RTEMS_BSD_VFS_TRACE) {
 		printf(
@@ -685,12 +720,20 @@ restart:
 		}
 		goto restart;
 	}
+
+	vn_lock(dvp, LK_EXCLUSIVE | LK_RETRY);
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+
 	vfs_notify_upper(vp, VFS_NOTIFY_UPPER_UNLINK);
 	if (vp->v_type == VDIR) {
 		error = VOP_RMDIR(dvp, vp, &cn);
 	} else {
 		error = VOP_REMOVE(dvp, vp, &cn);
 	}
+
+	VOP_UNLOCK(vp);
+	VOP_UNLOCK(dvp);
+
 	vn_finished_write(mp);
 out:
 	return rtems_bsd_error_to_status_and_errno(error);
@@ -718,6 +761,8 @@ rtems_bsd_vfs_symlink(const rtems_filesystem_location_info_t *targetdirloc,
 	struct mount *mp;
 	struct vnode *tdvp = rtems_bsd_libio_loc_to_vnode(targetdirloc);
 	struct pwd *pwd;
+	struct pwddesc *oldpd;
+	struct pwddesc *newpd;
 	struct vattr vattr;
 	struct nameidata nd;
 	int error;
@@ -732,6 +777,10 @@ rtems_bsd_vfs_symlink(const rtems_filesystem_location_info_t *targetdirloc,
 		return rtems_bsd_error_to_status_and_errno(ENOMEM);
 	}
 	fdp = td->td_proc->p_fd;
+	oldpd = td->td_proc->p_pd;
+	newpd = pdinit(oldpd, false);
+	td->td_proc->p_pd = newpd;
+
 	pwd = pwd_get_smr();
 	vref(pwd->pwd_cdir);
 	pwd_chdir(curthread, tdvp);
@@ -776,6 +825,8 @@ restart:
 	vput(nd.ni_dvp);
 	vn_finished_write(mp);
 out:
+	pdescfree(td);
+	td->td_proc->p_pd = oldpd;
 	return rtems_bsd_error_to_status_and_errno(error);
 }
 

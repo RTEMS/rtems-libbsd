@@ -1044,9 +1044,12 @@ rtems_bsd_sysgen_open_node(
 	struct filedesc *fdp;
 	struct file *fp;
 	const bool creat = (oflag & O_CREAT) == O_CREAT;
-  struct pwd *pwd = pwd_get_smr();
+	struct pwd *pwd;
+	struct pwddesc *oldpd;
+	struct pwddesc *newpd;
 	struct vnode *cdir;
-	struct vnode *rdir;
+	struct vnode *old_cdir;
+	struct vnode *old_rdir;
 	const char *opath;
 	rtems_filesystem_location_info_t *rootloc;
 	int opathlen;
@@ -1075,6 +1078,12 @@ rtems_bsd_sysgen_open_node(
 
 	rootloc = &iop->pathinfo.mt_entry->mt_fs_root->location;
 
+	oldpd = td->td_proc->p_pd;
+	newpd = pdinit(oldpd, false);
+	td->td_proc->p_pd = newpd;
+
+	pwd = pwd_get_smr();
+
 	/*
 	 * There is no easy or clean means to open a vnode and follow the
 	 * POSIX open semantics. See `kern_openat`. You can open a vnode but
@@ -1100,6 +1109,8 @@ rtems_bsd_sysgen_open_node(
 	if (rtems_filesystem_is_current_directory(opath, opathlen) ||
 	    rtems_filesystem_is_parent_directory(opath, opathlen)) {
 		if (((oflag + 1) & _FWRITE) == _FWRITE) {
+			pdescfree(td);
+			td->td_proc->p_pd = oldpd;
 			if (RTEMS_BSD_SYSCALL_TRACE) {
 				printf("bsd: sys: open: write to .  or ..\n");
 			}
@@ -1123,13 +1134,12 @@ rtems_bsd_sysgen_open_node(
 		}
 	}
 
-	rdir = pwd->pwd_cdir;
-	vref(rdir);
+	old_cdir = pwd->pwd_cdir;
+	old_rdir = pwd->pwd_rdir;
+	vref(old_cdir);
 	vref(cdir);
 	pwd_chdir(td, cdir);
-	cdir = rdir;
-	rdir = pwd->pwd_rdir;
-	pwd_chroot(td, pwd->pwd_cdir);
+	pwd_chroot(td, cdir);
 
 	if (RTEMS_BSD_SYSCALL_TRACE) {
 		struct vnode* _vn = rtems_bsd_libio_loc_to_vnode(&iop->pathinfo);
@@ -1146,6 +1156,10 @@ rtems_bsd_sysgen_open_node(
 	    UIO_USERSPACE, oflag, mode);
 
 	if (error != 0) {
+		pwd_chdir(td, old_cdir);
+		pwd_chroot(td, old_rdir);
+		pdescfree(td);
+		td->td_proc->p_pd = oldpd;
 		if (RTEMS_BSD_SYSCALL_TRACE) {
 			printf("bsd: sys: open: error = (%d) %s\n", error,
 			    strerror(error));
@@ -1155,8 +1169,12 @@ rtems_bsd_sysgen_open_node(
 
 	fd = td->td_retval[0];
 
-	pwd_chdir(td, cdir);
-	pwd_chroot(td, rdir);
+	pwd_chdir(td, old_cdir);
+	pwd_chroot(td, old_rdir);
+
+	pdescfree(td);
+	td->td_proc->p_pd = oldpd;
+
 	FILEDESC_XLOCK(fdp);
 	if (fd < fdp->fd_nfiles) {
 		struct vnode *vn;

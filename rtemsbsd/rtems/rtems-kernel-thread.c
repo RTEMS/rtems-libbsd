@@ -48,8 +48,10 @@
 #include <sys/proc.h>
 #include <sys/kthread.h>
 #include <sys/malloc.h>
+#include <sys/vnode.h>
 #include <sys/selinfo.h>
 #include <sys/sleepqueue.h>
+#include <sys/filedesc.h>
 
 #include <rtems/bsd/bsd.h>
 
@@ -72,6 +74,14 @@ rtems_bsd_get_thread(const Thread_Control *thread)
 	return thread->extensions[rtems_bsd_extension_index];
 }
 
+bool rtems_bsd_get_extension_index(size_t *index) {
+	if (index == NULL || !rtems_bsd_thread_ready_to_start) {
+		return false;
+	}
+	*index = rtems_bsd_extension_index;
+	return true;
+}
+
 static Thread_Control *
 rtems_bsd_get_thread_by_id(rtems_id task_id)
 {
@@ -90,19 +100,31 @@ struct thread *
 rtems_bsd_thread_create(Thread_Control *thread, int wait)
 {
 	struct thread *td = malloc(sizeof(*td), M_TEMP, M_ZERO | wait);
+	struct proc *proc = malloc(sizeof(*proc), M_TEMP, M_ZERO | wait);
 
-	if (td != NULL) {
+	if (td != NULL && proc != NULL) {
 		struct sleepqueue *sq = sleepq_alloc();
 		if (sq != NULL) {
-			td->td_proc = &proc0;
+			proc->p_ucred = proc0.p_ucred;
+			proc->p_fd = proc0.p_fd;
+			proc->p_fdtol = proc0.p_fdtol;
+			proc->p_pd = proc0.p_pd;
+			proc->p_pid = proc0.p_pid;
+			proc->p_sysent = proc0.p_sysent;
+			td->td_proc = proc;
 			td->td_ucred = crget();
 			crcopy(td->td_ucred, proc0.p_ucred);
 			td->td_thread = thread;
 			td->td_sleepqueue = sq;
 		} else {
 			free(td, M_TEMP);
+			free(proc, M_TEMP);
 			td = NULL;
 		}
+	} else {
+		free(td, M_TEMP);
+		free(proc, M_TEMP);
+		td = NULL;
 	}
 
 	thread->extensions[rtems_bsd_extension_index] = td;
@@ -191,6 +213,7 @@ rtems_bsd_extension_thread_delete(
 		seltdfini(td);
 		sleepq_free(td->td_sleepqueue);
 		crfree(td->td_ucred);
+		free(td->td_proc, M_TEMP);
 		free(td, M_TEMP);
 	}
 }

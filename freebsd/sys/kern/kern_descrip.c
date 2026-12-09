@@ -2655,6 +2655,7 @@ fdescfree(struct thread *td)
 	fdescfree_fds(td, fdp);
 }
 
+#endif /* __rtems__ */
 void
 pdescfree(struct thread *td)
 {
@@ -2668,13 +2669,20 @@ pdescfree(struct thread *td)
 	/*
 	 * Check pdhold for an explanation.
 	 */
+#ifndef __rtems__
 	atomic_store_ptr(&p->p_pd, NULL);
+#else /* __rtems__ */
+	atomic_store_ptr((volatile uintptr_t*)(&p->p_pd), (uintptr_t)NULL);
+#endif /* __rtems__ */
 	atomic_thread_fence_seq_cst();
+#ifndef __rtems__
 	PROC_WAIT_UNLOCKED(p);
+#endif /* __rtems__ */
 
 	pddrop(pdp);
 }
 
+#ifndef __rtems__
 /*
  * For setugid programs, we don't want to people to use that setugidness
  * to generate error messages which write to a file which otherwise would

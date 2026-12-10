@@ -185,6 +185,7 @@ rtems_bsd_vfs_vnode_componentname(struct componentname *cnd, struct vnode *vp,
 	size_t sznamelen = namemax;
 	name[namemax] = '\0';
 	tvp = vp;
+	vref(tvp);
 	error = vn_vptocnp(&tvp, name, &sznamelen);
 	if (error == 0) {
 		vrele(tvp);
@@ -682,7 +683,7 @@ rtems_bsd_vfs_rmnod(const rtems_filesystem_location_info_t *parentloc,
 	struct vnode *dvp = rtems_bsd_libio_loc_to_vnode(parentloc);
 	struct vnode *tvp;
 	struct componentname cn;
-	char name[255];
+	char name[NAME_MAX + 1];
 	int error;
 	if (RTEMS_BSD_VFS_TRACE) {
 		printf("bsd: vfs: rmnod vn=%p at=%p\n", vp, dvp);
@@ -706,7 +707,6 @@ rtems_bsd_vfs_rmnod(const rtems_filesystem_location_info_t *parentloc,
 	if (RTEMS_BSD_VFS_TRACE) {
 		printf("bsd: vfs: rmnod name=%s\n", cn.cn_nameptr);
 	}
-	vref(vp);
 restart:
 	bwillwrite();
 	if (vp->v_vflag & VV_ROOT) {
@@ -886,7 +886,7 @@ rtems_bsd_vfs_rename(const rtems_filesystem_location_info_t *oldparentloc,
 	struct nameidata fromnd;
 	struct nameidata tond;
 	struct componentname cn;
-	char fromname[255];
+	char fromname[NAME_MAX + 1];
 	int error;
 	if (RTEMS_BSD_VFS_TRACE) {
 		printf("bsd: vfs: rename from=%p/%p to=%p/%s\n", olddvp, oldvp,
@@ -906,20 +906,22 @@ rtems_bsd_vfs_rename(const rtems_filesystem_location_info_t *oldparentloc,
 			    "bsd: vfs: rename: componentname lookup: %p: (%d) %s\n",
 			    oldvp, error, strerror(error));
 		}
-		goto out2;
+		goto out1;
 	}
 	if (RTEMS_BSD_VFS_TRACE) {
 		printf("bsd: vfs: rename fromname=%s\n", cn.cn_nameptr);
 	}
 again:
 	bwillwrite();
+	vref(olddvp);
 	NDINIT_ATVP(&fromnd, DELETE, WANTPARENT | AUDITVNODE1,
 	    UIO_SYSSPACE, cn.cn_nameptr, olddvp);
 	error = namei(&fromnd);
 	if (error != 0) {
-		goto out2;
+		goto out1;
 	}
 	fvp = fromnd.ni_vp;
+	vref(newdvp);
 	NDINIT_ATVP(&tond, RENAME,
 	    LOCKPARENT | LOCKLEAF | NOCACHE | AUDITVNODE2,
 	    UIO_SYSSPACE, name, newdvp);
@@ -949,9 +951,6 @@ again:
 			vput(tdvp);
 		vrele(fromnd.ni_dvp);
 		vrele(fvp);
-		vrele(tond.ni_startdir);
-		if (fromnd.ni_startdir != NULL)
-			vrele(fromnd.ni_startdir);
 		error = vn_start_write(NULL, &mp, V_XSLEEP | PCATCH);
 		if (error != 0)
 			return (error);
@@ -988,14 +987,10 @@ out:
 		vrele(fromnd.ni_dvp);
 		vrele(fvp);
 	}
-	vrele(tond.ni_startdir);
 	vn_finished_write(mp);
-out1:
-	if (fromnd.ni_startdir)
-		vrele(fromnd.ni_startdir);
 	if (error == -1)
 		error = 0;
-out2:
+out1:
 	return rtems_bsd_error_to_status_and_errno(error);
 }
 

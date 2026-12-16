@@ -43,6 +43,10 @@
 #include <net/if_media.h>
 #include <netinet/in.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif /* __cplusplus */
+
 struct rtems_bsd_iface {
 	char name[IFNAMSIZ];
 	int unit;
@@ -58,5 +62,9 @@ struct rtems_bsd_iface {
  */
 int rtems_bsd_iface_get(const char *name, struct rtems_bsd_iface *iface);
 int rtems_bsd_iface_link_state(const char *name, bool *state);
+
+#ifdef __cplusplus
+}
+#endif /* __cplusplus */
 
 #endif

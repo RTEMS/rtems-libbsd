@@ -144,25 +144,6 @@ cpu_startup(void *dummy)
 }
 SYSINIT(cpu, SI_SUB_CPU, SI_ORDER_FIRST, cpu_startup, NULL);
 
-static bool update_bsd_thread_procs(rtems_tcb *tcb, void *arg) {
-	size_t rtems_bsd_extension_index;
-	bool valid = rtems_bsd_get_extension_index(&rtems_bsd_extension_index);
-	if (valid) {
-		struct thread *td = tcb->extensions[rtems_bsd_extension_index];
-		if (td != NULL) {
-			struct proc *proc = td->td_proc;
-
-			proc->p_ucred = proc0.p_ucred;
-			proc->p_fd = proc0.p_fd;
-			proc->p_fdtol = proc0.p_fdtol;
-			proc->p_pd = proc0.p_pd;
-			proc->p_pid = proc0.p_pid;
-			proc->p_sysent = proc0.p_sysent;
-		}
-	}
-	return false;
-}
-
 /*
  * Create a single process. RTEMS is a single address, single process OS.
  */
@@ -183,7 +164,7 @@ proc0_init(void *dummy)
 	newcred->cr_groups[0] = 0;
 	newcred->cr_rgid = 0;
 	tmpuinfo.ui_uid = 1;
-	curthread->td_ucred = newcred;
+	curthread->td_ucred = newcred; /* referenced in ufind */
 	newcred->cr_uidinfo = newcred->cr_ruidinfo = &tmpuinfo;
 	newcred->cr_uidinfo = uifind(0);
 	newcred->cr_ruidinfo = uifind(0);
@@ -201,8 +182,6 @@ proc0_init(void *dummy)
 	p->p_sysent = &rtems_sysvec;
 	uuid_generate(uuid);
 	uuid_unparse(uuid, prison0.pr_hostuuid);
-
-	rtems_task_iterate(update_bsd_thread_procs, &thread_count);
 }
 SYSINIT(p0init, SI_SUB_INTRINSIC, SI_ORDER_FIRST, proc0_init, NULL);
 

@@ -75,7 +75,7 @@ rtems_bsd_get_thread(const Thread_Control *thread)
 }
 
 bool rtems_bsd_get_extension_index(size_t *index) {
-	if (index == NULL || !rtems_bsd_thread_ready_to_start) {
+	if (index == NULL) {
 		return false;
 	}
 	*index = rtems_bsd_extension_index;
@@ -96,27 +96,40 @@ rtems_bsd_get_thread_by_id(rtems_id task_id)
 	return (thread);
 }
 
-struct thread *
+static void
+rtems_bsd_thread_proc_init(struct thread *td, int wait)
+{
+	/*
+	 * Only copy proc0 once it has been initialised. There is a delicate
+	 * sequenece to initialise proc0 where curthread is set up so uifind
+	 * works so we leave td_proc until proc0 has a pid. Referencing
+	 * curthread in proc0_init brings us here.
+	 */
+	if (td->td_proc->p_pid == 0 && proc0.p_pid != 0) {
+		td->td_proc->p_ucred = proc0.p_ucred;
+		td->td_proc->p_fd = proc0.p_fd;
+		td->td_proc->p_fdtol = proc0.p_fdtol;
+		td->td_proc->p_pd = proc0.p_pd;
+		td->td_proc->p_pid = proc0.p_pid;
+		td->td_proc->p_sysent = proc0.p_sysent;
+		td->td_ucred = crget();
+		crcopy(td->td_ucred, proc0.p_ucred);
+	}
+}
+
+static struct thread *
 rtems_bsd_thread_create(Thread_Control *thread, int wait)
 {
 	struct thread *td = malloc(sizeof(*td), M_TEMP, M_ZERO | wait);
 	struct proc *proc = malloc(sizeof(*proc), M_TEMP, M_ZERO | wait);
-
 	if (td != NULL && proc != NULL) {
-		struct sleepqueue *sq = sleepq_alloc();
-		if (sq != NULL) {
-			proc->p_ucred = proc0.p_ucred;
-			proc->p_fd = proc0.p_fd;
-			proc->p_fdtol = proc0.p_fdtol;
-			proc->p_pd = proc0.p_pd;
-			proc->p_pid = proc0.p_pid;
-			proc->p_sysent = proc0.p_sysent;
+		td->td_sleepqueue = sleepq_alloc();
+		if (td->td_sleepqueue != NULL) {
 			td->td_proc = proc;
-			td->td_ucred = crget();
-			crcopy(td->td_ucred, proc0.p_ucred);
+			rtems_bsd_thread_proc_init(td, wait);
 			td->td_thread = thread;
-			td->td_sleepqueue = sq;
-		} else {
+			thread->extensions[rtems_bsd_extension_index] = td;
+		}	else {
 			free(td, M_TEMP);
 			free(proc, M_TEMP);
 			td = NULL;
@@ -126,9 +139,6 @@ rtems_bsd_thread_create(Thread_Control *thread, int wait)
 		free(proc, M_TEMP);
 		td = NULL;
 	}
-
-	thread->extensions[rtems_bsd_extension_index] = td;
-
 	return td;
 }
 
@@ -145,6 +155,10 @@ rtems_bsd_get_curthread(int wait)
 	}
 
 	if (td != NULL) {
+		rtems_bsd_thread_proc_init(td, wait);
+  }
+
+	if (td != NULL && td->td_ucred != NULL) {
 		if (td->td_ucred->cr_uid != uid || td->td_ucred->cr_gid != gid) {
 			if (td->td_ucred->cr_ref > 1) {
 				struct ucred* newcred = crget();

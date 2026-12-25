@@ -183,7 +183,7 @@ proc0_init(void *dummy)
 	newcred->cr_groups[0] = 0;
 	newcred->cr_rgid = 0;
 	tmpuinfo.ui_uid = 1;
-	curthread->td_ucred = newcred;
+	curthread->td_ucred = newcred; /* referenced in ufind */
 	newcred->cr_uidinfo = newcred->cr_ruidinfo = &tmpuinfo;
 	newcred->cr_uidinfo = uifind(0);
 	newcred->cr_ruidinfo = uifind(0);

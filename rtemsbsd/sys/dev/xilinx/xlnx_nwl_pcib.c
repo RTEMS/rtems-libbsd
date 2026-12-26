@@ -69,6 +69,7 @@ struct xlnx_nwl_pcib_softc {
     struct resource* msi_intr[2];
     struct resource* misc_intr;
     struct xlnx_nwl_pcib_irqsrc* isrcs;
+    int isrcs_registered;
     device_t dev;
     void* intr_cookie[3];
 };
@@ -130,6 +131,8 @@ static int xlnx_nwl_pcib_locate_bridge_window(device_t dev,
     reg = (uint16_t)((limit >> 16) & 0xFFFF);
     xlnx_nwl_pcib_write_config(dev, 0, 0, 0, PCIR_PMLIMITL_1, reg, 2);
     xlnx_nwl_pcib_write_config(dev, 0, 0, 0, PCIR_PMLIMITH_1, (limit >> 32), 4);
+
+    return 0;
 }
 
 static int xlnx_nwl_pcib_init(device_t dev, struct xlnx_nwl_pcib_softc* sc) {
@@ -180,7 +183,7 @@ static int xlnx_nwl_pcib_init(device_t dev, struct xlnx_nwl_pcib_softc* sc) {
     /* Disable, clear and enable interrupts */
     bus_write_4(sc->breg, XLNX_NWLP_MSGF_MISC_MASK, 0x00000000);
     bus_write_4(sc->breg, XLNX_NWLP_MSGF_MISC_STATUS, 0xFFFFFFFF);
-    bus_write_4(sc->breg, XLNX_NWLP_MSGF_MISC_MASK, 
+    bus_write_4(sc->breg, XLNX_NWLP_MSGF_MISC_MASK,
         XLNX_NWLP_MISC_RX_MSG_AVAIL
         | XLNX_NWLP_MISC_RX_MSG_OVER
         | XLNX_NWLP_MISC_UC_WRITE
@@ -212,6 +215,7 @@ static int xlnx_nwl_pcib_register_msi(struct xlnx_nwl_pcib_softc* sc) {
             device_printf(sc->dev, "failed to register MSI interrupt: %d\n", error);
             return error;
         }
+        sc->isrcs_registered = irq + 1;
     }
 
     error = intr_msi_register(sc->dev,
@@ -366,10 +370,71 @@ static int xlnx_nwl_pcib_misc_intr(void* arg) {
     if (reg & XLNX_NWLP_MISC_LINK_DOWN) {
         device_printf(sc->dev, "PCIe Link down\n");
         bus_write_4(sc->breg, XLNX_NWLP_MSGF_MISC_STATUS,
-            XLNX_NWLP_MISC_E_ADDR_TRANS);
+            XLNX_NWLP_MISC_LINK_DOWN);
     }
 
     return FILTER_HANDLED;
+}
+
+static int xlnx_nwl_pcib_fdt_detach(device_t dev) {
+    struct xlnx_nwl_pcib_softc* sc;
+    int irq;
+
+    sc = device_get_softc(dev);
+
+    if (sc->intr_cookie[2] != NULL) {
+        bus_teardown_intr(dev, sc->misc_intr, sc->intr_cookie[2]);
+        sc->intr_cookie[2] = NULL;
+    }
+    if (sc->misc_intr != NULL) {
+        bus_release_resource(dev, SYS_RES_IRQ,
+            rman_get_rid(sc->misc_intr), sc->misc_intr);
+        sc->misc_intr = NULL;
+    }
+    if (sc->intr_cookie[1] != NULL) {
+        bus_teardown_intr(dev, sc->msi_intr[1], sc->intr_cookie[1]);
+        sc->intr_cookie[1] = NULL;
+    }
+    if (sc->msi_intr[1] != NULL) {
+        bus_release_resource(dev, SYS_RES_IRQ,
+            rman_get_rid(sc->msi_intr[1]), sc->msi_intr[1]);
+        sc->msi_intr[1] = NULL;
+    }
+    if (sc->intr_cookie[0] != NULL) {
+        bus_teardown_intr(dev, sc->msi_intr[0], sc->intr_cookie[0]);
+        sc->intr_cookie[0] = NULL;
+    }
+    if (sc->msi_intr[0] != NULL) {
+        bus_release_resource(dev, SYS_RES_IRQ,
+            rman_get_rid(sc->msi_intr[0]), sc->msi_intr[0]);
+        sc->msi_intr[0] = NULL;
+    }
+    for (irq = 0; irq < sc->isrcs_registered; irq++) {
+        intr_isrc_deregister(&sc->isrcs[irq].isrc);
+    }
+    sc->isrcs_registered = 0;
+    if (sc->isrcs != NULL) {
+        free(sc->isrcs, M_DEVBUF);
+        sc->isrcs = NULL;
+    }
+    if (sc->cfg != NULL) {
+        bus_release_resource(dev, SYS_RES_MEMORY,
+            rman_get_rid(sc->cfg), sc->cfg);
+        sc->cfg = NULL;
+    }
+    if (sc->pcireg != NULL) {
+        bus_release_resource(dev, SYS_RES_MEMORY,
+            rman_get_rid(sc->pcireg), sc->pcireg);
+        sc->pcireg = NULL;
+    }
+    if (sc->breg != NULL) {
+        bus_release_resource(dev, SYS_RES_MEMORY,
+            rman_get_rid(sc->breg), sc->breg);
+        sc->breg = NULL;
+    }
+    mtx_destroy(&sc->msi_mtx);
+
+    return (0);
 }
 
 static int xlnx_nwl_pcib_fdt_attach(device_t dev) {
@@ -394,39 +459,42 @@ static int xlnx_nwl_pcib_fdt_attach(device_t dev) {
     error = ofw_bus_find_string_index(node, "reg-names", "breg", &rid);
     if (error != 0) {
         device_printf(dev, "could not get breg memory: %d\n", error);
-        return (error);
+        goto fail;
     }
     sc->breg = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
         RF_ACTIVE);
     if (sc->breg == NULL) {
         device_printf(dev, "could not allocate breg memory.\n");
-        return (ENXIO);
+        error = ENXIO;
+        goto fail;
     }
 
     /* Attach PCI attributes */
     error = ofw_bus_find_string_index(node, "reg-names", "pcireg", &rid);
     if (error != 0) {
         device_printf(dev, "could not get pcireg memory: %d\n", error);
-        return (error);
+        goto fail;
     }
     sc->pcireg = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
         RF_ACTIVE);
     if (sc->pcireg == NULL) {
         device_printf(dev, "could not allocate pcireg memory.\n");
-        return (ENXIO);
+        error = ENXIO;
+        goto fail;
     }
 
     /* Attach PCI configuration space */
     error = ofw_bus_find_string_index(node, "reg-names", "cfg", &rid);
     if (error != 0) {
         device_printf(dev, "could not get cfg memory: %d\n", error);
-        return (error);
+        goto fail;
     }
     sc->cfg = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
         RF_ACTIVE);
     if (sc->cfg == NULL) {
         device_printf(dev, "could not allocate cfg memory.\n");
-        return (ENXIO);
+        error = ENXIO;
+        goto fail;
     }
     core_sc->res = sc->cfg;
 
@@ -434,19 +502,20 @@ static int xlnx_nwl_pcib_fdt_attach(device_t dev) {
     error = ofw_bus_find_string_index(node, "interrupt-names", "msi0", &rid);
     if (error != 0) {
         device_printf(dev, "could not get MSI0 interrupt: %d\n", error);
-        return (error);
+        goto fail;
     }
     sc->msi_intr[0] = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid,
         RF_ACTIVE);
     if (sc->msi_intr[0] == NULL) {
         device_printf(dev, "could not allocate MSI0 interrupt.\n");
-        return (ENXIO);
+        error = ENXIO;
+        goto fail;
     }
     error = bus_setup_intr(dev, sc->msi_intr[0], INTR_TYPE_MISC | INTR_MPSAFE,
         xlnx_nwl_pcib_msi0_intr, NULL, sc, &sc->intr_cookie[0]);
     if (error != 0) {
         device_printf(dev, "could not setup MSI0 interrupt handler: %d\n", error);
-        return (error);
+        goto fail;
     }
     bus_describe_intr(dev, sc->msi_intr[0], sc->intr_cookie[0], "msi0");
 
@@ -454,19 +523,20 @@ static int xlnx_nwl_pcib_fdt_attach(device_t dev) {
     error = ofw_bus_find_string_index(node, "interrupt-names", "msi1", &rid);
     if (error != 0) {
         device_printf(dev, "could not get MSI1 interrupt: %d\n", error);
-        return (error);
+        goto fail;
     }
     sc->msi_intr[1] = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid,
         RF_ACTIVE);
     if (sc->msi_intr[1] == NULL) {
         device_printf(dev, "could not allocate MSI1 interrupt.\n");
-        return (ENXIO);
+        error = ENXIO;
+        goto fail;
     }
     error = bus_setup_intr(dev, sc->msi_intr[1], INTR_TYPE_MISC | INTR_MPSAFE,
         xlnx_nwl_pcib_msi1_intr, NULL, sc, &sc->intr_cookie[1]);
     if (error != 0) {
         device_printf(dev, "could not setup MSI1 interrupt handler: %d\n", error);
-        return (error);
+        goto fail;
     }
     bus_describe_intr(dev, sc->msi_intr[1], sc->intr_cookie[1], "msi1");
 
@@ -474,41 +544,51 @@ static int xlnx_nwl_pcib_fdt_attach(device_t dev) {
     error = ofw_bus_find_string_index(node, "interrupt-names", "misc", &rid);
     if (error != 0) {
         device_printf(dev, "could not get MISC interrupt: %d\n", error);
-        return (error);
+        goto fail;
     }
     sc->misc_intr = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid,
         RF_ACTIVE);
     if (sc->misc_intr == NULL) {
         device_printf(dev, "could not allocate MISC interrupt.\n");
-        return (ENXIO);
+        error = ENXIO;
+        goto fail;
     }
     error = bus_setup_intr(dev, sc->misc_intr, INTR_TYPE_MISC | INTR_MPSAFE,
         xlnx_nwl_pcib_misc_intr, NULL, sc, &sc->intr_cookie[2]);
     if (error != 0) {
         device_printf(dev, "could not setup MISC interrupt handler: %d\n", error);
-        return (error);
+        goto fail;
     }
     bus_describe_intr(dev, sc->misc_intr, sc->intr_cookie[2], "misc");
 
     error = xlnx_nwl_pcib_init(dev, sc);
     if (error != 0) {
-        return (error);
+        goto fail;
     }
 
     error = xlnx_nwl_pcib_register_msi(sc);
     if (error != 0) {
-        return (error);
+        goto fail;
     }
 
     error = pci_host_generic_setup_fdt(dev);
     if (error != 0) {
-        return (error);
+        goto fail;
     }
 
     xlnx_nwl_pcib_locate_bridge_window(dev, sc);
 
     device_add_child(dev, "pci", -1);
-    return bus_generic_attach(dev);
+    error = bus_generic_attach(dev);
+    if (error != 0) {
+        goto fail;
+    }
+
+    return (0);
+
+fail:
+    xlnx_nwl_pcib_fdt_detach(dev);
+    return (error);
 }
 
 static bool xlnx_nwl_pcib_link_up(struct xlnx_nwl_pcib_softc* sc) {
@@ -634,7 +714,7 @@ static int xlnx_nwl_pcib_msi_alloc_msi(device_t dev, device_t child, int count,
 
     found = false;
 
-    for (first_irq = 0; (first_irq + count) < XLNX_NWLP_MSI_MAX; ) {
+    for (first_irq = 0; (first_irq + count) <= XLNX_NWLP_MSI_MAX; ) {
         found = true;
         /* Check for continuous region of free MSIs. */
         for (i = first_irq; i < first_irq + count; ++i) {
@@ -765,6 +845,7 @@ static device_method_t xlnx_nwl_pcib_fdt_methods[] = {
     /* Device interface */
     DEVMETHOD(device_probe,       xlnx_nwl_pcib_fdt_probe),
     DEVMETHOD(device_attach,      xlnx_nwl_pcib_fdt_attach),
+    DEVMETHOD(device_detach,      xlnx_nwl_pcib_fdt_detach),
 
     /* pcib interface */
     DEVMETHOD(pcib_read_config,   xlnx_nwl_pcib_read_config),
